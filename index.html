@@ -961,8 +961,12 @@ input[type="month"]::-webkit-calendar-picker-indicator:hover {
         </select>
       </div>
       <div class="fg" id="fg-rcpt-retdate">
-        <label class="fl">收據繳回日期</label>
-        <input type="date" class="fc" id="rcpt-retdate" onchange="onReceiptRetDateChange(this.value)" oninput="onReceiptRetDateChange(this.value)"/>
+        <label class="fl">收據繳回日期 <span style="font-size:11px;color:var(--t3);font-weight:400">(有填即自動標記已繳回)</span></label>
+        <div class="flex g2i">
+          <input type="date" class="fc" id="rcpt-retdate" style="flex:1" onchange="onReceiptRetDateChange(this.value)" oninput="onReceiptRetDateChange(this.value)"/>
+          <button type="button" class="btn btn-sec btn-sm" onclick="setRcptRetDateToday()" title="快速填入今天日期" style="white-space:nowrap;padding:6px 10px;font-size:12px">📅 今天</button>
+          <button type="button" class="btn btn-sec btn-sm" onclick="clearRcptRetDate()" title="清空日期並改為尚未繳回" style="white-space:nowrap;padding:6px 8px;font-size:12px">✕</button>
+        </div>
       </div>
     </div>
 
@@ -3039,6 +3043,21 @@ function renderReceipts() {
   }).join('');
 }
 
+function setRcptRetDateToday() {
+  const retDateEl = document.getElementById('rcpt-retdate');
+  const statusEl = document.getElementById('rcpt-status');
+  const today = tod();
+  if (retDateEl) retDateEl.value = today;
+  if (statusEl) statusEl.value = 'returned';
+}
+
+function clearRcptRetDate() {
+  const retDateEl = document.getElementById('rcpt-retdate');
+  const statusEl = document.getElementById('rcpt-status');
+  if (retDateEl) retDateEl.value = '';
+  if (statusEl) statusEl.value = 'unreturned';
+}
+
 function onReceiptStatusChange(val) {
   const retDateEl = document.getElementById('rcpt-retdate');
   if (!retDateEl) return;
@@ -3052,7 +3071,7 @@ function onReceiptStatusChange(val) {
 function onReceiptRetDateChange(val) {
   const statusEl = document.getElementById('rcpt-status');
   if (!statusEl) return;
-  if (val) {
+  if (val && val.trim()) {
     statusEl.value = 'returned';
   } else {
     statusEl.value = 'unreturned';
@@ -3128,13 +3147,21 @@ async function submitReceiptModal() {
   const cat = document.getElementById('rcpt-cat').value;
   const loc = document.getElementById('rcpt-loc').value;
   const paidBy = document.getElementById('rcpt-paidby').value || null;
-  let status = document.getElementById('rcpt-status').value;
-  let retDate = document.getElementById('rcpt-retdate').value || null;
+  const statusVal = document.getElementById('rcpt-status').value;
+  const retDateEl = document.getElementById('rcpt-retdate');
+  const rawRetDate = (retDateEl ? retDateEl.value : '').trim();
 
-  // 雙向智慧連動：只要有填繳回日期，狀態必然判定為已繳回；若選擇已繳回但未填日期，預設今天
-  if (retDate) {
+  // 雙向智慧連動（以繳回日期為最高準則）：
+  // 1. 只要有填繳回日期，狀態必然判定為已繳回 (returned)
+  // 2. 若日期為空但狀態選已繳回，自動補今天日期
+  // 3. 兩者皆為空/未繳回，才判定為尚未繳回
+  let status = 'unreturned';
+  let retDate = null;
+  if (rawRetDate) {
     status = 'returned';
-  } else if (status === 'returned') {
+    retDate = rawRetDate;
+  } else if (statusVal === 'returned') {
+    status = 'returned';
     retDate = tod();
   } else {
     status = 'unreturned';
@@ -3173,7 +3200,7 @@ async function submitReceiptModal() {
   };
 
   closeM('mo-receipt');
-  toast(isEdit ? '已成功更新公司收據！' : '已成功新增公司收據！', 'success');
+  toast(isEdit ? (status === 'returned' ? `已成功更新收據（已標記為 ${retDate} 繳回）` : '已成功更新收據（⚠️ 尚未繳回）') : '已成功新增公司收據！', 'success');
   await saveData();
   renderReceipts();
 }
@@ -3183,14 +3210,23 @@ async function quickToggleReceiptStatus(id) {
   if (!r) return;
   const itemTitle = `${r.vendor || ''} ${r.category || ''}`.trim() || r.name || '收據';
   const isNowReturned = isRcptReturned(r);
+
   if (isNowReturned) {
+    const curDate = r.returnDate || '已繳回';
+    const choice = confirm(`「${itemTitle}」目前已標記為已繳回（${curDate}）。\n\n按「確定」：切換為【⚠️ 尚未繳回】\n按「取消」：保持現狀`);
+    if (!choice) return;
     r.status = 'unreturned';
     r.returnDate = null;
     toast(`已將「${itemTitle}」切換為尚未繳回`, 'info');
   } else {
+    // 尚未繳回：跳出確認並可自訂繳回日期，預設今天
+    const defaultDate = tod();
+    const promptDate = prompt(`標記「${itemTitle}」為已繳回實體收據：\n請確認或輸入繳回日期（預設今天）：`, defaultDate);
+    if (promptDate === null) return; // 使用者按取消
+    const finalDate = promptDate.trim() || defaultDate;
     r.status = 'returned';
-    r.returnDate = tod();
-    toast(`已將「${itemTitle}」標記為已繳回收據（${r.returnDate}）`, 'success');
+    r.returnDate = finalDate;
+    toast(`已將「${itemTitle}」標記為已繳回收據（${finalDate}）`, 'success');
   }
   r.updatedAt = Date.now();
   await saveData();
@@ -3492,10 +3528,12 @@ async function submitFixed(){
       if (D.fixedExecutions[ex.id]) {
         D.fixedExecutions[ex.id].location = loc;
         if (!D.fixedExecutions[ex.id].note) D.fixedExecutions[ex.id].note = note;
-        // 若固定項目已填收據繳回日期，自動把對應 execution 標記為已扣款
-        if (returnDate && !D.fixedExecutions[ex.id].done) {
+        // 若固定項目已填收據繳回日期，同步更新對應 execution
+        if (returnDate) {
           D.fixedExecutions[ex.id].done = true;
           D.fixedExecutions[ex.id].returnDate = returnDate;
+        } else if (returnDate === null || returnDate === '') {
+          D.fixedExecutions[ex.id].returnDate = null;
         }
       }
       const tx = txs().find(t => t.ref === ex.id);
