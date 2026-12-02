@@ -1155,7 +1155,7 @@ const rcptVendors = () => (D.receiptVendors && D.receiptVendors.length) ? D.rece
 // ═══════════════════════════════════════════════
 //  PHOTO HELPERS
 // ═══════════════════════════════════════════════
-function compressImage(file, maxSide = 900, quality = 0.75) {
+function compressImage(file, maxSide = 720, quality = 0.6) {
   return new Promise((resolve) => {
     if (!file) return resolve(null);
     const reader = new FileReader();
@@ -1320,7 +1320,7 @@ async function getPhotoData(fileInputId, hiddenValId) {
   }
   return {
     photos: list.length ? list : null,
-    photo: list.length ? list[0] : null
+    photo: null
   };
 }
 
@@ -1475,6 +1475,96 @@ let supabaseClient = null;
 let roomSubscription = null;
 
 // ═══════════════════════════════════════════════
+//  INDEXEDDB CACHE & PHOTO DEDUPLICATION
+// ═══════════════════════════════════════════════
+function openCacheDB() {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const req = indexedDB.open('sfund_idb', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('rooms')) db.createObjectStore('rooms');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+
+async function idbGetRoom(roomCode) {
+  if (!roomCode) return null;
+  const db = await openCacheDB();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('rooms', 'readonly');
+      const req = tx.objectStore('rooms').get(roomCode);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+
+async function idbSetRoom(roomCode, data) {
+  if (!roomCode || !data) return false;
+  const db = await openCacheDB();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('rooms', 'readwrite');
+      const req = tx.objectStore('rooms').put(data, roomCode);
+      req.onsuccess = () => resolve(true);
+      req.onerror = () => resolve(false);
+    } catch (e) { resolve(false); }
+  });
+}
+
+async function saveLocalRoomCache(roomCode, data) {
+  if (!roomCode || !data) return;
+  await idbSetRoom(roomCode, data);
+  try {
+    localStorage.setItem('sfund_data_' + roomCode, JSON.stringify(data));
+  } catch (e) {
+    // localStorage quota (~5MB) exceeded: remove stale smaller snapshot so it doesn't shadow IndexedDB
+    try { localStorage.removeItem('sfund_data_' + roomCode); } catch (_) {}
+  }
+}
+
+async function loadLocalRoomCache(roomCode) {
+  if (!roomCode) return null;
+  const idbData = await idbGetRoom(roomCode);
+  let lsData = null;
+  try {
+    const cached = localStorage.getItem('sfund_data_' + roomCode);
+    if (cached) lsData = JSON.parse(cached);
+  } catch (e) {}
+  if (idbData && lsData) {
+    return (idbData._localUpdatedAt || 0) >= (lsData._localUpdatedAt || 0) ? idbData : lsData;
+  }
+  return idbData || lsData || null;
+}
+
+function deduplicatePhotosInData(dataObj) {
+  if (!dataObj || typeof dataObj !== 'object') return;
+  const collections = ['transactions', 'fixedItems', 'fixedExecutions', 'deposits', 'companyReceipts'];
+  for (const col of collections) {
+    const map = dataObj[col];
+    if (!map || typeof map !== 'object') continue;
+    for (const key of Object.keys(map)) {
+      const item = map[key];
+      if (!item || typeof item !== 'object') continue;
+      if (item.photo && (!Array.isArray(item.photos) || !item.photos.length)) {
+        item.photos = [item.photo];
+      }
+      if ('photo' in item && item.photo !== null) {
+        item.photo = null;
+      }
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════
 //  INIT & SUPABASE REALTIME
 // ═══════════════════════════════════════════════
 function init() {
@@ -1501,18 +1591,18 @@ function init() {
 }
 
 async function saveData() {
+  // Remove duplicate photo fields so payload stays as small as possible
+  deduplicatePhotosInData(D);
   // Stamp a local timestamp so we can compare versions later
   D._localUpdatedAt = Date.now();
   renderAppUI();
-  // Always save to localStorage first (reliable fallback)
+  // Always save to IndexedDB (+ localStorage if within quota)
   if (CFG && CFG.roomCode) {
-    try {
-      localStorage.setItem('sfund_data_' + CFG.roomCode, JSON.stringify(D));
-    } catch(e) {}
+    await saveLocalRoomCache(CFG.roomCode, D);
   }
   // Sync to Supabase if client is available
   const key = CFG && CFG.supabaseKey;
-  if (!supabaseClient || !CFG.roomCode || !key) return;
+  if (!supabaseClient || !CFG.roomCode || !key) return true;
   try {
     const { error } = await supabaseClient.from('rooms').upsert({
       room_code: CFG.roomCode,
@@ -1522,10 +1612,13 @@ async function saveData() {
     if (error) {
       console.error('Supabase save error:', error);
       toast('⚠️ 雲端儲存失敗（' + error.message + '），資料已暫存於本機', 'error');
+      return false;
     }
+    return true;
   } catch(e) {
     console.error('Supabase save exception:', e);
     toast('⚠️ 雲端儲存失敗，資料已暫存於本機', 'error');
+    return false;
   }
 }
 
@@ -1553,12 +1646,8 @@ async function startApp() {
 
     if (CFG.roomCode) {
       try {
-        // Load local cache first
-        let localD = null;
-        try {
-          const cached = localStorage.getItem('sfund_data_' + CFG.roomCode);
-          if (cached) localD = JSON.parse(cached);
-        } catch(e) {}
+        // Load local cache first (IndexedDB + localStorage fallback)
+        const localD = await loadLocalRoomCache(CFG.roomCode);
 
         const { data, error } = await supabaseClient.from('rooms').select('data').eq('room_code', CFG.roomCode).maybeSingle();
         if (error) {
@@ -1569,6 +1658,7 @@ async function startApp() {
           // Room doesn't exist in Supabase - use local or init
           if (localD && localD.members && Object.keys(localD.members).length > 0) {
             D = localD;
+            deduplicatePhotosInData(D);
             // Push local data to Supabase to create the room
             await supabaseClient.from('rooms').upsert({ room_code: CFG.roomCode, data: D, updated_at: new Date().toISOString() });
           } else {
@@ -1583,21 +1673,21 @@ async function startApp() {
             // Local is NEWER than Supabase - use local and push to Supabase
             console.log('Local data is newer, syncing to Supabase...');
             D = localD;
+            deduplicatePhotosInData(D);
             await supabaseClient.from('rooms').upsert({ room_code: CFG.roomCode, data: D, updated_at: new Date().toISOString() });
             toast('已同步本機最新資料到雲端', 'info');
           } else {
             // Supabase is up to date - use it
             D = remoteD;
-            try { localStorage.setItem('sfund_data_' + CFG.roomCode, JSON.stringify(D)); } catch(e){}
+            deduplicatePhotosInData(D);
+            await saveLocalRoomCache(CFG.roomCode, D);
           }
         }
       } catch(eDb) {
         console.warn(eDb);
         // Network error - use local cache
-        try {
-          const cached = localStorage.getItem('sfund_data_' + CFG.roomCode);
-          if (cached) D = JSON.parse(cached);
-        } catch(e) {}
+        const cachedD = await loadLocalRoomCache(CFG.roomCode);
+        if (cachedD) D = cachedD;
       }
     }
     
@@ -1619,8 +1709,9 @@ function listen() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: 'room_code=eq.' + CFG.roomCode }, (payload) => {
         if (payload.new && payload.new.data) {
           D = payload.new.data;
+          deduplicatePhotosInData(D);
           if (CFG && CFG.roomCode) {
-            try { localStorage.setItem('sfund_data_' + CFG.roomCode, JSON.stringify(D)); } catch(e){}
+            saveLocalRoomCache(CFG.roomCode, D);
           }
           renderAppUI();
         }
@@ -3200,9 +3291,9 @@ async function submitReceiptModal() {
   };
 
   closeM('mo-receipt');
-  toast(isEdit ? (status === 'returned' ? `已成功更新收據（已標記為 ${retDate} 繳回）` : '已成功更新收據（⚠️ 尚未繳回）') : '已成功新增公司收據！', 'success');
-  await saveData();
+  const saved = await saveData();
   renderReceipts();
+  if (saved) toast(isEdit ? (status === 'returned' ? `已成功更新收據（已標記為 ${retDate} 繳回）` : '已成功更新收據（⚠️ 尚未繳回）') : '已成功新增公司收據！', 'success');
 }
 
 async function quickToggleReceiptStatus(id) {
@@ -3397,8 +3488,9 @@ async function submitFunds(){
       location: loc, amount: amt, date, note, photo: photo || null, photos: photos || null,
       paidBy: CFG.currentMemberId || null, balanceAfter: D.balance, createdAt: Date.now()
     };
-    closeM('mo-funds'); toast('已成功注入資金 NT$' + fmt(amt), 'success');
-    await saveData();
+    closeM('mo-funds');
+    const saved = await saveData();
+    if (saved) toast('已成功注入資金 NT$' + fmt(amt), 'success');
   }catch(e){toast('操作失敗：' + e.message, 'error');}
 }
 
@@ -3448,8 +3540,9 @@ async function submitDeposit(){
       if (tx && D.transactions[tx.id]) {
         D.transactions[tx.id] = { ...D.transactions[tx.id], name: mName(mid) + ' 繳款', amount: amt, date, location: loc, paidBy: mid, note, photo: photo || null, photos: photos || null, balanceAfter: D.balance };
       }
-      closeM('mo-dep'); toast('已更新繳款紀錄與照片', 'success');
-      await saveData();
+      closeM('mo-dep');
+      const saved = await saveData();
+      if (saved) toast('已更新繳款紀錄與照片', 'success');
     } catch (e) { toast('更新失敗', 'error'); }
   } else {
     try{
@@ -3458,8 +3551,9 @@ async function submitDeposit(){
       D.deposits[key] = { id: key, memberId: mid, amount: amt, date, location: loc, note, photo: photo || null, photos: photos || null, createdAt: Date.now() };
       const txKey = 'tx_' + gid();
       D.transactions[txKey] = { id: txKey, type: 'in', name: mName(mid) + ' 繳款', location: loc, amount: amt, date, paidBy: mid, note, photo: photo || null, photos: photos || null, ref: key, balanceAfter: D.balance, createdAt: Date.now() };
-      closeM('mo-dep'); toast(mName(mid) + ' 繳款 NT$' + fmt(amt), 'success');
-      await saveData();
+      closeM('mo-dep');
+      const saved = await saveData();
+      if (saved) toast(mName(mid) + ' 繳款 NT$' + fmt(amt), 'success');
     }catch(e){toast('操作失敗', 'error');}
   }
 }
@@ -3545,8 +3639,9 @@ async function submitFixed(){
     const id = 'fix_' + gid();
     D.fixedItems[id] = { id, ...data, active: true, createdAt: Date.now() };
   }
-  closeM('mo-fixed'); toast(eid?'已更新固定支出並同步帳目明細':'已新增固定支出','success');
-  await saveData();
+  closeM('mo-fixed');
+  const saved = await saveData();
+  if (saved) toast(eid?'已更新固定支出並同步帳目明細':'已新增固定支出','success');
 }
 
 // --- Exec ---
@@ -3587,8 +3682,8 @@ async function submitExec(){
   const fid=document.getElementById('exec-fid').value, exId=document.getElementById('exec-eid').value, paid=document.getElementById('exec-paid').value||null, loc=document.getElementById('exec-loc').value||'P2', date=document.getElementById('exec-date').value, returnDate=document.getElementById('exec-return-date').value||null, note=document.getElementById('exec-note').value.trim();
   const f=D.fixedItems[fid]; if(!f)return;
   if(!date)return toast('請選擇日期','error');
-  const { photo, photos } = await getPhotoData('exec-photo-input', 'exec-photo-val');
-  const finalPhoto = photo || (f ? f.photo : null);
+  const { photos } = await getPhotoData('exec-photo-input', 'exec-photo-val');
+  const finalPhoto = null;
   const finalPhotos = photos || (f ? (f.photos || (f.photo ? [f.photo] : null)) : null);
 
   if (exId) {
@@ -3604,8 +3699,9 @@ async function submitExec(){
         D.transactions[tx.id] = { ...D.transactions[tx.id], name: f.name + '（固定）', category: f.name, amount: f.amount, date, location: loc, paidBy: paid, note, photo: finalPhoto, photos: finalPhotos };
       }
       if (f) f.returnDate = returnDate;
-      closeM('mo-exec'); toast(returnDate ? '已更新扣款紀錄與收據繳回日期' : '已更新扣款紀錄（⚠️ 收據尚未繳回）', 'success');
-      await saveData();
+      closeM('mo-exec');
+      const saved = await saveData();
+      if (saved) toast(returnDate ? '已更新扣款紀錄與收據繳回日期' : '已更新扣款紀錄（⚠️ 收據尚未繳回）', 'success');
     } catch (e) { toast('更新失敗：' + e.message, 'error'); }
   } else {
     const m=mon();
@@ -3617,8 +3713,9 @@ async function submitExec(){
       const txKey = 'tx_' + gid();
       D.transactions[txKey] = { id: txKey, type: 'out', name: f.name + '（固定）', category: f.name || '固定支出', location: loc, amount: f.amount, date, paidBy: paid, note, photo: finalPhoto, photos: finalPhotos, ref: key, balanceAfter: D.balance, createdAt: Date.now() };
       if (f) f.returnDate = returnDate;
-      closeM('mo-exec'); toast('已成功扣款 NT$' + fmt(f.amount) + (returnDate ? '（收據已繳回）' : '（⚠️ 收據尚未繳回）'), 'success');
-      await saveData();
+      closeM('mo-exec');
+      const saved = await saveData();
+      if (saved) toast('已成功扣款 NT$' + fmt(f.amount) + (returnDate ? '（收據已繳回）' : '（⚠️ 收據尚未繳回）'), 'success');
     }catch(e){toast('扣款失敗：' + e.message, 'error');}
   }
 }
@@ -3683,8 +3780,8 @@ async function submitTxEdit() {
       }
     }
     closeM('mo-tx-edit');
-    toast('已更新紀錄與照片', 'success');
-    await saveData();
+    const saved = await saveData();
+    if (saved) toast('已更新紀錄與照片', 'success');
   } catch (e) {
     toast('更新失敗：' + e.message, 'error');
   }
@@ -3850,13 +3947,10 @@ async function showSetup() {
   // Step 2: Ensure D has members immediately (from cache or defaults) so the UI is never blank
   let loadedFromCache = false;
   try {
-    const cached = localStorage.getItem('sfund_data_' + currentRoom);
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed && parsed.members && Object.keys(parsed.members).length > 0) {
-        D = parsed;
-        loadedFromCache = true;
-      }
+    const cached = await loadLocalRoomCache(currentRoom);
+    if (cached && cached.members && Object.keys(cached.members).length > 0) {
+      D = cached;
+      loadedFromCache = true;
     }
   } catch(e) {}
 
@@ -3881,11 +3975,13 @@ async function showSetup() {
       if (error) {
         console.warn('Supabase fetch error:', error.message);
       } else if (!data) {
+        deduplicatePhotosInData(D);
         await tmpClient.from('rooms').upsert({ room_code: currentRoom, data: D, updated_at: new Date().toISOString() });
-        try { localStorage.setItem('sfund_data_' + currentRoom, JSON.stringify(D)); } catch(e){}
+        await saveLocalRoomCache(currentRoom, D);
       } else if (data && data.data) {
         D = data.data;
-        try { localStorage.setItem('sfund_data_' + currentRoom, JSON.stringify(D)); } catch(e){}
+        deduplicatePhotosInData(D);
+        await saveLocalRoomCache(currentRoom, D);
         fillLoginSelect('s-mid-sel');
       }
     }
@@ -4016,8 +4112,8 @@ function step3() {
     role: m.role || 'user'
   };
   localStorage.setItem(LK, JSON.stringify(CFG));
-  // Always save current data to localStorage so it persists across login/logout
-  try { localStorage.setItem('sfund_data_' + roomCode, JSON.stringify(D)); } catch(e) {}
+  // Always save current data to local cache so it persists across login/logout
+  await saveLocalRoomCache(roomCode, D);
 
   const setupEl = document.getElementById('setup-screen');
   if (setupEl) setupEl.style.display = 'none';
