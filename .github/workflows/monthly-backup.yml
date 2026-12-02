@@ -2,9 +2,7 @@ name: Monthly Auto Backup
 
 on:
   schedule:
-    # Runs at 16:00 UTC on the last day of every month, which is 00:00 UTC+8 (Taiwan Time) on the 1st of every month
-    - cron: '0 16 28-31 * *'
-    # Also runs on the 1st at 00:00 UTC as safety fallback
+    # Runs at 00:00 UTC (08:00 UTC+8 Taiwan Time) on the 1st of every month
     - cron: '0 0 1 * *'
   workflow_dispatch: # Allows manual trigger from GitHub Actions tab
 
@@ -21,31 +19,57 @@ jobs:
       - name: Fetch Supabase Backup Data
         run: |
           mkdir -p backups
-          DATE_STR=$(date +'%Y-%m-%d')
-          echo "Fetching backup for date: $DATE_STR"
-          
-          curl -s -X GET "https://vdrtmtqdhmeroakwwsiv.supabase.co/rest/v1/rooms?select=*" \
-            -H "apikey: sb_publishable_F-LXdSZKmj58_32w2vESFQ_Fjt0CHgD" \
-            -H "Authorization: Bearer sb_publishable_F-LXdSZKmj58_32w2vESFQ_Fjt0CHgD" \
-            -H "Content-Type: application/json" > backups/raw_rooms.json
+          python3 - << 'EOF'
+          import datetime, json, time, urllib.parse, urllib.request
 
-          # Verify JSON is valid
-          python3 -c "
-          import json, datetime
-          with open('backups/raw_rooms.json', 'r', encoding='utf-8') as f:
-              rooms = json.load(f)
-          payload = {
-              'backupDate': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-              'totalRooms': len(rooms),
-              'rooms': rooms
+          SUPABASE_URL = "https://vdrtmtqdhmeroakwwsiv.supabase.co"
+          SUPABASE_KEY = "sb_publishable_F-LXdSZKmj58_32w2vESFQ_Fjt0CHgD"
+          HEADERS = {
+              "apikey": SUPABASE_KEY,
+              "Authorization": f"Bearer {SUPABASE_KEY}",
+              "Content-Type": "application/json",
           }
-          with open(f'backups/backup_{DATE_STR}.json', 'w', encoding='utf-8') as f:
-              json.dump(payload, f, ensure_ascii=False, indent=2)
-          with open('backups/backup_latest.json', 'w', encoding='utf-8') as f:
-              json.dump(payload, f, ensure_ascii=False, indent=2)
-          "
-          rm backups/raw_rooms.json
-          echo "Backup files generated successfully."
+
+          def fetch_json(path, retries=3):
+              url = f"{SUPABASE_URL}/rest/v1/{path}"
+              for attempt in range(1, retries + 1):
+                  try:
+                      req = urllib.request.Request(url, headers=HEADERS)
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          body = resp.read().decode("utf-8")
+                          return json.loads(body)
+                  except Exception as exc:
+                      print(f"Attempt {attempt}/{retries} failed for {path}: {exc}")
+                      if attempt == retries:
+                          raise
+                      time.sleep(3 * attempt)
+
+          room_list = fetch_json("rooms?select=room_code")
+          rooms = []
+          for entry in room_list:
+              code = entry.get("room_code")
+              if not code:
+                  continue
+              encoded = urllib.parse.quote(code, safe="")
+              rows = fetch_json(f"rooms?room_code=eq.{encoded}&select=*")
+              rooms.extend(rows)
+
+          tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+          now_tw = datetime.datetime.now(tz_tw)
+          date_str = now_tw.strftime("%Y-%m-%d")
+
+          payload = {
+              "backupDate": now_tw.strftime("%Y-%m-%d %H:%M:%S"),
+              "totalRooms": len(rooms),
+              "rooms": rooms,
+          }
+
+          for fname in (f"backups/backup_{date_str}.json", "backups/backup_latest.json"):
+              with open(fname, "w", encoding="utf-8") as f:
+                  json.dump(payload, f, ensure_ascii=False, indent=2)
+
+          print(f"Backup files generated for {date_str}: {len(rooms)} rooms")
+          EOF
 
       - name: Commit and push backup file
         run: |
@@ -56,5 +80,6 @@ jobs:
             echo "No changes to commit"
           else
             git commit -m "chore(backup): auto monthly backup $(date +'%Y-%m-%d')"
+            git pull --rebase origin main
             git push origin main
           fi
