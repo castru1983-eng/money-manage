@@ -329,6 +329,7 @@ input[type="month"]::-webkit-calendar-picker-indicator:hover {
     <button type="button" class="mod-tab-btn active" id="mob-btn-fund" onclick="switchModule('fund')">💰 共用金</button>
     <button type="button" class="mod-tab-btn" id="mob-btn-receipt" onclick="switchModule('receipt')">🧾 公司收據<span id="mob-rcpt-dot" style="display:none;width:6px;height:6px;border-radius:50%;background:var(--amber);box-shadow:0 0 6px var(--amber);margin-left:3px"></span></button>
   </div>
+  <button type="button" class="mob-menu-btn" onclick="syncFromCloud(true)" title="立即從雲端同步最新資料" aria-label="重新同步">🔄</button>
 </header>
 <aside id="sidebar">
   <div class="sb-logo">
@@ -373,7 +374,10 @@ input[type="month"]::-webkit-calendar-picker-indicator:hover {
   <div class="nav-label" style="margin-top:10px">其他</div>
   <div class="nav-item" id="nav-settings" onclick="go('settings')"><span class="ni">⚙️</span>系統設定</div>
   <div class="sb-footer">
-    <div class="sync-row"><div class="sync-dot" id="sync-dot"></div><span id="sync-txt">即時同步中</span></div>
+    <div class="sync-row" style="justify-content:space-between;width:100%">
+      <div style="display:flex;align-items:center;gap:7px"><div class="sync-dot" id="sync-dot"></div><span id="sync-txt">即時同步中</span></div>
+      <button type="button" onclick="syncFromCloud(true)" title="立即從雲端同步最新資料" style="background:rgba(255,255,255,0.06);border:1px solid var(--border);color:var(--t2);border-radius:6px;padding:2px 7px;font-size:11px;cursor:pointer">🔄 同步</button>
+    </div>
   </div>
 </aside>
 
@@ -1624,16 +1628,18 @@ async function saveData() {
   const key = CFG && CFG.supabaseKey;
   if (!supabaseClient || !CFG.roomCode || !key) return true;
   try {
+    const nowIso = new Date().toISOString();
     const { error } = await supabaseClient.from('rooms').upsert({
       room_code: CFG.roomCode,
       data: D,
-      updated_at: new Date().toISOString()
+      updated_at: nowIso
     });
     if (error) {
       console.error('Supabase save error:', error);
       toast('⚠️ 雲端儲存失敗（' + error.message + '），資料已暫存於本機', 'error');
       return false;
     }
+    _lastSyncedRemoteAt = Date.parse(nowIso) || Date.now();
     return true;
   } catch(e) {
     console.error('Supabase save exception:', e);
@@ -1669,11 +1675,12 @@ async function startApp() {
         // Load local cache first (IndexedDB + localStorage fallback)
         const localD = await loadLocalRoomCache(CFG.roomCode);
 
-        const { data, error } = await supabaseClient.from('rooms').select('data').eq('room_code', CFG.roomCode).maybeSingle();
+        const { data, error } = await supabaseClient.from('rooms').select('data,updated_at').eq('room_code', CFG.roomCode).maybeSingle();
         if (error) {
           console.error('Fetch room error:', error);
           // Supabase read failed - use local cache
           if (localD) D = localD;
+          toast('⚠️ 雲端讀取失敗，目前顯示本機快取（可點左下角 🔄 同步重試）', 'error');
         } else if (!data) {
           // Room doesn't exist in Supabase - use local or init
           if (localD && localD.members && Object.keys(localD.members).length > 0) {
@@ -1688,6 +1695,7 @@ async function startApp() {
           const remoteD = data.data;
           const remoteTs = remoteD._localUpdatedAt || 0;
           const localTs = (localD && localD._localUpdatedAt) || 0;
+          _lastSyncedRemoteAt = data.updated_at ? Date.parse(data.updated_at) : remoteTs;
 
           if (localTs > remoteTs) {
             // Local is NEWER than Supabase - use local and push to Supabase
@@ -1708,14 +1716,85 @@ async function startApp() {
         // Network error - use local cache
         const cachedD = await loadLocalRoomCache(CFG.roomCode);
         if (cachedD) D = cachedD;
+        toast('⚠️ 雲端連線異常，目前顯示本機快取（可點 🔄 同步重試）', 'error');
       }
     }
     
     renderAppUI();
     try { listen(); } catch(eL) { console.warn(eL); }
+    startAutoSync();
   } catch(e) {
     console.error(e);
     toast('連線提示：' + e.message, 'error');
+  }
+}
+
+let _lastSyncedRemoteAt = 0;
+let _lastSyncCheckAt = 0;
+let _syncInFlight = false;
+let _autoSyncTimer = null;
+let _autoSyncBound = false;
+
+async function syncFromCloud(force = false) {
+  if (!supabaseClient || !CFG || !CFG.roomCode || _syncInFlight) return;
+  const now = Date.now();
+  if (!force && now - _lastSyncCheckAt < 10000) return;
+  _lastSyncCheckAt = now;
+  _syncInFlight = true;
+  try {
+    if (!force) {
+      // Lightweight check (~50 bytes) because Realtime skips >1MB JSONB payloads
+      const { data: meta, error: metaErr } = await supabaseClient
+        .from('rooms')
+        .select('updated_at')
+        .eq('room_code', CFG.roomCode)
+        .maybeSingle();
+      if (metaErr || !meta || !meta.updated_at) return;
+      const remoteUpdatedMs = Date.parse(meta.updated_at) || 0;
+      if (remoteUpdatedMs <= _lastSyncedRemoteAt) return;
+    }
+
+    const { data, error } = await supabaseClient
+      .from('rooms')
+      .select('data,updated_at')
+      .eq('room_code', CFG.roomCode)
+      .maybeSingle();
+    if (error) {
+      if (force) toast('⚠️ 同步失敗：' + error.message, 'error');
+      return;
+    }
+    if (data && data.data) {
+      const remoteD = data.data;
+      const remoteTs = remoteD._localUpdatedAt || 0;
+      const localTs = D._localUpdatedAt || 0;
+      if (force || remoteTs > localTs) {
+        D = remoteD;
+        deduplicatePhotosInData(D);
+        await saveLocalRoomCache(CFG.roomCode, D);
+        _lastSyncedRemoteAt = data.updated_at ? Date.parse(data.updated_at) : remoteTs;
+        renderAppUI();
+        toast('🔄 已從雲端同步最新資料', 'info');
+      } else {
+        _lastSyncedRemoteAt = data.updated_at ? Date.parse(data.updated_at) : _lastSyncedRemoteAt;
+        if (force) toast('✅ 目前已是最新資料', 'success');
+      }
+    }
+  } catch (e) {
+    if (force) toast('⚠️ 同步失敗，請稍後再試', 'error');
+  } finally {
+    _syncInFlight = false;
+  }
+}
+
+function startAutoSync() {
+  if (_autoSyncTimer) clearInterval(_autoSyncTimer);
+  _autoSyncTimer = setInterval(() => syncFromCloud(false), 30000);
+  if (!_autoSyncBound) {
+    _autoSyncBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) syncFromCloud(false);
+    });
+    window.addEventListener('focus', () => syncFromCloud(false));
   }
 }
 
