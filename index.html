@@ -1266,31 +1266,52 @@ async function captureScreenshot(prevWrapId, hiddenValId, gridId) {
   }
 }
 
-async function pastePhotoFromClipboard(prevWrapId, hiddenValId, gridId) {
+async function processClipboardBlobs(blobs, prevWrapId, hiddenValId, gridId) {
+  let added = 0;
+  for (const blob of blobs) {
+    if (!blob) continue;
+    const b64 = await compressImage(blob, 720, 0.6);
+    if (b64) {
+      appendPhotoToForm(b64, prevWrapId, hiddenValId, gridId);
+      added++;
+    }
+  }
+  return added;
+}
+
+async function pastePhotoFromClipboard(prevWrapId, hiddenValId, gridId, btnEl) {
   if (!navigator.clipboard || !navigator.clipboard.read) {
-    return toast('瀏覽器不支援直接讀取剪貼簿，請按 Ctrl+V 貼上或使用選擇照片', 'info');
+    toast('請直接在視窗內按 Ctrl+V（或手機長按輸入框貼上）', 'info');
+    return;
+  }
+  const origText = btnEl ? btnEl.innerHTML : '';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.innerHTML = '⏳ 讀取剪貼簿...';
   }
   try {
     const items = await navigator.clipboard.read();
-    let added = 0;
+    const blobs = [];
     for (const item of items) {
       const imgType = item.types.find((t) => t.startsWith('image/'));
       if (imgType) {
-        const blob = await item.getType(imgType);
-        const b64 = await compressImage(blob, 720, 0.6);
-        if (b64) {
-          appendPhotoToForm(b64, prevWrapId, hiddenValId, gridId);
-          added++;
-        }
+        blobs.push(await item.getType(imgType));
       }
     }
+    const added = await processClipboardBlobs(blobs, prevWrapId, hiddenValId, gridId);
     if (added > 0) toast(`📋 已貼上 ${added} 張截圖！`, 'success');
-    else toast('剪貼簿中沒有圖片，請先截圖或複製圖片後再貼上', 'info');
+    else toast('剪貼簿中沒有圖片，請先截圖（例如 Win+Shift+S）後再貼上', 'info');
   } catch (err) {
+    console.warn('clipboard.read error:', err);
     if (err && err.name === 'NotAllowedError') {
-      toast('請允許讀取剪貼簿權限，或直接在視窗內按 Ctrl+V 貼上', 'info');
+      toast('瀏覽器未授權按鈕讀取剪貼簿，請直接按 Ctrl+V 貼上！', 'info');
     } else {
-      toast('讀取剪貼簿失敗，可直接按 Ctrl+V 貼上', 'error');
+      toast('無法由按鈕讀取剪貼簿，請直接按 Ctrl+V 貼上！', 'info');
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.innerHTML = origText;
     }
   }
 }
@@ -1319,7 +1340,7 @@ function initPhotoUploadTools() {
     pasteBtn.className = 'btn btn-sec btn-sm';
     pasteBtn.innerHTML = '📋 貼上截圖';
     pasteBtn.title = '從剪貼簿貼上截圖 (也可直接按 Ctrl+V)';
-    pasteBtn.onclick = () => pastePhotoFromClipboard(prevId, valId, gridId);
+    pasteBtn.onclick = () => pastePhotoFromClipboard(prevId, valId, gridId, pasteBtn);
 
     if (clearBtn) {
       actions.insertBefore(shotBtn, clearBtn);
@@ -1333,26 +1354,34 @@ function initPhotoUploadTools() {
   if (!window._photoPasteBound) {
     window._photoPasteBound = true;
     document.addEventListener('paste', async (e) => {
-      const openModal = document.querySelector('.mo.open');
+      const openModals = Array.from(document.querySelectorAll('.mo.open'));
+      const openModal = openModals[openModals.length - 1];
       if (!openModal) return;
       const hidden = openModal.querySelector('.photo-upload-box input[type="hidden"][id$="-photo-val"]');
       if (!hidden) return;
-      const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
-      const imgItems = items.filter((it) => it.type && it.type.startsWith('image/'));
-      if (!imgItems.length) return;
-      e.preventDefault();
-      const prefix = hidden.id.replace(/-photo-val$/, '');
-      let added = 0;
-      for (const it of imgItems) {
-        const blob = it.getAsFile();
-        const b64 = await compressImage(blob, 720, 0.6);
-        if (b64) {
-          appendPhotoToForm(b64, `${prefix}-photo-prev`, `${prefix}-photo-val`, `${prefix}-photo-grid`);
-          added++;
+
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const blobs = [];
+      const items = Array.from(cd.items || []);
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) blobs.push(f);
         }
       }
+      if (!blobs.length && cd.files && cd.files.length) {
+        for (const f of Array.from(cd.files)) {
+          if (f.type && f.type.startsWith('image/')) blobs.push(f);
+        }
+      }
+      if (!blobs.length) return;
+
+      e.preventDefault();
+      const prefix = hidden.id.replace(/-photo-val$/, '');
+      const added = await processClipboardBlobs(blobs, `${prefix}-photo-prev`, `${prefix}-photo-val`, `${prefix}-photo-grid`);
       if (added > 0) toast(`📋 已貼上 ${added} 張截圖！`, 'success');
-    });
+    }, true);
   }
 }
 
