@@ -1179,30 +1179,181 @@ const rcptVendors = () => (D.receiptVendors && D.receiptVendors.length) ? D.rece
 // ═══════════════════════════════════════════════
 //  PHOTO HELPERS
 // ═══════════════════════════════════════════════
+function compressCanvasToJpeg(sourceEl, srcW, srcH, maxSide = 720, quality = 0.6) {
+  let w = srcW, h = srcH;
+  if (!w || !h) return null;
+  if (w > maxSide || h > maxSide) {
+    if (w > h) { h = Math.round((h * maxSide) / w); w = maxSide; }
+    else { w = Math.round((w * maxSide) / h); h = maxSide; }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(sourceEl, 0, 0, w, h);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
 function compressImage(file, maxSide = 720, quality = 0.6) {
   return new Promise((resolve) => {
     if (!file) return resolve(null);
     const reader = new FileReader();
     reader.onload = (e) => {
       const img = new Image();
-      img.onload = () => {
-        let w = img.width, h = img.height;
-        if (w > maxSide || h > maxSide) {
-          if (w > h) { h = Math.round((h * maxSide) / w); w = maxSide; }
-          else { w = Math.round((w * maxSide) / h); h = maxSide; }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
+      img.onload = () => resolve(compressCanvasToJpeg(img, img.width, img.height, maxSide, quality));
       img.onerror = () => resolve(null);
       img.src = e.target.result;
     };
     reader.onerror = () => resolve(null);
     reader.readAsDataURL(file);
   });
+}
+
+function getFormPhotoList(hiddenValId) {
+  const hiddenInput = document.getElementById(hiddenValId);
+  if (!hiddenInput || !hiddenInput.value) return [];
+  try {
+    const parsed = JSON.parse(hiddenInput.value);
+    if (Array.isArray(parsed)) return parsed;
+    if (typeof parsed === 'string') return [parsed];
+  } catch (e) {
+    if (hiddenInput.value) return [hiddenInput.value];
+  }
+  return [];
+}
+
+function appendPhotoToForm(b64, prevWrapId, hiddenValId, gridId) {
+  if (!b64) return;
+  const list = getFormPhotoList(hiddenValId);
+  list.push(b64);
+  renderPhotoPreviews(list, prevWrapId, hiddenValId, gridId);
+}
+
+async function captureScreenshot(prevWrapId, hiddenValId, gridId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    return toast('此裝置或瀏覽器不支援螢幕截圖，請改用「選擇照片/拍照」或「貼上截圖」', 'error');
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { cursor: 'never' },
+      audio: false
+    });
+    const video = document.createElement('video');
+    video.srcObject = stream;
+    video.muted = true;
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = () => resolve();
+      video.onerror = () => reject(new Error('無法讀取畫面串流'));
+    });
+    await video.play();
+    // Wait briefly so the browser paints the first captured frame
+    await new Promise((r) => setTimeout(r, 150));
+    const b64 = compressCanvasToJpeg(video, video.videoWidth, video.videoHeight, 900, 0.65);
+    if (!b64) return toast('截圖失敗，請重試', 'error');
+    appendPhotoToForm(b64, prevWrapId, hiddenValId, gridId);
+    toast('📸 已擷取畫面並加入照片！', 'success');
+  } catch (err) {
+    if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+      toast('已取消螢幕截圖', 'info');
+    } else {
+      console.error('螢幕截圖失敗:', err);
+      toast('螢幕截圖失敗：' + (err && err.message ? err.message : '未知錯誤'), 'error');
+    }
+  } finally {
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+  }
+}
+
+async function pastePhotoFromClipboard(prevWrapId, hiddenValId, gridId) {
+  if (!navigator.clipboard || !navigator.clipboard.read) {
+    return toast('瀏覽器不支援直接讀取剪貼簿，請按 Ctrl+V 貼上或使用選擇照片', 'info');
+  }
+  try {
+    const items = await navigator.clipboard.read();
+    let added = 0;
+    for (const item of items) {
+      const imgType = item.types.find((t) => t.startsWith('image/'));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        const b64 = await compressImage(blob, 720, 0.6);
+        if (b64) {
+          appendPhotoToForm(b64, prevWrapId, hiddenValId, gridId);
+          added++;
+        }
+      }
+    }
+    if (added > 0) toast(`📋 已貼上 ${added} 張截圖！`, 'success');
+    else toast('剪貼簿中沒有圖片，請先截圖或複製圖片後再貼上', 'info');
+  } catch (err) {
+    if (err && err.name === 'NotAllowedError') {
+      toast('請允許讀取剪貼簿權限，或直接在視窗內按 Ctrl+V 貼上', 'info');
+    } else {
+      toast('讀取剪貼簿失敗，可直接按 Ctrl+V 貼上', 'error');
+    }
+  }
+}
+
+function initPhotoUploadTools() {
+  document.querySelectorAll('.photo-upload-box').forEach((box) => {
+    const actions = box.querySelector('.photo-upload-actions');
+    const hidden = box.querySelector('input[type="hidden"][id$="-photo-val"]');
+    if (!actions || !hidden || actions.dataset.screenshotReady) return;
+    actions.dataset.screenshotReady = '1';
+    const prefix = hidden.id.replace(/-photo-val$/, '');
+    const prevId = `${prefix}-photo-prev`;
+    const valId = `${prefix}-photo-val`;
+    const gridId = `${prefix}-photo-grid`;
+    const clearBtn = actions.querySelector('.btn-d');
+
+    const shotBtn = document.createElement('button');
+    shotBtn.type = 'button';
+    shotBtn.className = 'btn btn-sec btn-sm';
+    shotBtn.innerHTML = '📸 螢幕截圖';
+    shotBtn.title = '擷取螢幕、視窗或分頁畫面';
+    shotBtn.onclick = () => captureScreenshot(prevId, valId, gridId);
+
+    const pasteBtn = document.createElement('button');
+    pasteBtn.type = 'button';
+    pasteBtn.className = 'btn btn-sec btn-sm';
+    pasteBtn.innerHTML = '📋 貼上截圖';
+    pasteBtn.title = '從剪貼簿貼上截圖 (也可直接按 Ctrl+V)';
+    pasteBtn.onclick = () => pastePhotoFromClipboard(prevId, valId, gridId);
+
+    if (clearBtn) {
+      actions.insertBefore(shotBtn, clearBtn);
+      actions.insertBefore(pasteBtn, clearBtn);
+    } else {
+      actions.appendChild(shotBtn);
+      actions.appendChild(pasteBtn);
+    }
+  });
+
+  if (!window._photoPasteBound) {
+    window._photoPasteBound = true;
+    document.addEventListener('paste', async (e) => {
+      const openModal = document.querySelector('.mo.open');
+      if (!openModal) return;
+      const hidden = openModal.querySelector('.photo-upload-box input[type="hidden"][id$="-photo-val"]');
+      if (!hidden) return;
+      const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+      const imgItems = items.filter((it) => it.type && it.type.startsWith('image/'));
+      if (!imgItems.length) return;
+      e.preventDefault();
+      const prefix = hidden.id.replace(/-photo-val$/, '');
+      let added = 0;
+      for (const it of imgItems) {
+        const blob = it.getAsFile();
+        const b64 = await compressImage(blob, 720, 0.6);
+        if (b64) {
+          appendPhotoToForm(b64, `${prefix}-photo-prev`, `${prefix}-photo-val`, `${prefix}-photo-grid`);
+          added++;
+        }
+      }
+      if (added > 0) toast(`📋 已貼上 ${added} 張截圖！`, 'success');
+    });
+  }
 }
 
 function getItemPhotos(item) {
@@ -4242,6 +4393,7 @@ async function step3() {
 // ═══════════════════════════════════════════════
 //  BOOT
 // ═══════════════════════════════════════════════
+initPhotoUploadTools();
 init();
 </script>
 </body>
