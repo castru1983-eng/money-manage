@@ -1640,8 +1640,10 @@ function viewRecordPhotos(type, id, extraId) {
   } else if (type === 'fixed') {
     const ex = extraId ? (D.fixedExecutions && D.fixedExecutions[extraId]) : (D.fixedExecutions && D.fixedExecutions[id]);
     const f = D.fixedItems && D.fixedItems[id];
-    list = (ex && getItemPhotos(ex).length) ? getItemPhotos(ex) : (f ? getItemPhotos(f) : []);
-    title = ((ex && ex.name) || (f && f.name) || '固定支出') + ' 憑證';
+    const fPhotos = f ? getItemPhotos(f) : [];
+    const exPhotos = ex ? getItemPhotos(ex) : [];
+    list = fPhotos.length ? fPhotos : exPhotos;
+    title = ((f && f.name) || (ex && ex.name) || '固定支出') + ' 憑證';
   } else if (type === 'deposit') {
     const d = D.deposits && D.deposits[id];
     list = getItemPhotos(d);
@@ -2507,7 +2509,7 @@ function renderFixed() {
     const returnDate = (ex && ex.returnDate) || f.returnDate || null;
     const exPhotos = ex ? getItemPhotos(ex) : [];
     const fPhotos = getItemPhotos(f);
-    const itemPhotos = exPhotos.length ? exPhotos : fPhotos;
+    const itemPhotos = fPhotos.length ? fPhotos : exPhotos;
     const invoiceDateStr = f.dayDate ? f.dayDate : (f.day ? '每月 ' + f.day + ' 號' : '-');
 
     let returnDateHtml = '';
@@ -3917,6 +3919,8 @@ async function submitFixed(){
       if (D.fixedExecutions[ex.id]) {
         D.fixedExecutions[ex.id].location = loc;
         if (!D.fixedExecutions[ex.id].note) D.fixedExecutions[ex.id].note = note;
+        D.fixedExecutions[ex.id].photo = null;
+        D.fixedExecutions[ex.id].photos = photos || null;
         // 若固定項目已填收據繳回日期，同步更新對應 execution
         if (returnDate) {
           D.fixedExecutions[ex.id].done = true;
@@ -3927,7 +3931,7 @@ async function submitFixed(){
       }
       const tx = txs().find(t => t.ref === ex.id);
       if (tx && D.transactions[tx.id]) {
-        D.transactions[tx.id] = { ...D.transactions[tx.id], name: name + '（固定）', category: name, location: loc, amount: amt, note: tx.note || note };
+        D.transactions[tx.id] = { ...D.transactions[tx.id], name: name + '（固定）', category: name, location: loc, amount: amt, note: tx.note || note, photo: null, photos: photos || null };
       }
     }
   } else {
@@ -3993,7 +3997,10 @@ async function submitExec(){
       if (tx && D.transactions[tx.id]) {
         D.transactions[tx.id] = { ...D.transactions[tx.id], name: f.name + '（固定）', category: f.name, amount: f.amount, date, location: loc, paidBy: paid, note, photo: finalPhoto, photos: finalPhotos };
       }
-      if (f) f.returnDate = returnDate;
+      if (f) {
+        f.returnDate = returnDate;
+        if (finalPhotos) { f.photo = null; f.photos = finalPhotos; }
+      }
       closeM('mo-exec');
       const saved = await saveData();
       if (saved) toast(returnDate ? '已更新扣款紀錄與收據繳回日期' : '已更新扣款紀錄（⚠️ 收據尚未繳回）', 'success');
@@ -4007,7 +4014,10 @@ async function submitExec(){
       D.fixedExecutions[key] = { id: key, fixedId: fid, name: f.name, amount: f.amount, month: m, done: true, location: loc, date, paidBy: paid, returnDate, note, photo: finalPhoto, photos: finalPhotos, createdAt: Date.now() };
       const txKey = 'tx_' + gid();
       D.transactions[txKey] = { id: txKey, type: 'out', name: f.name + '（固定）', category: f.name || '固定支出', location: loc, amount: f.amount, date, paidBy: paid, note, photo: finalPhoto, photos: finalPhotos, ref: key, balanceAfter: D.balance, createdAt: Date.now() };
-      if (f) f.returnDate = returnDate;
+      if (f) {
+        f.returnDate = returnDate;
+        if (finalPhotos) { f.photo = null; f.photos = finalPhotos; }
+      }
       closeM('mo-exec');
       const saved = await saveData();
       if (saved) toast('已成功扣款 NT$' + fmt(f.amount) + (returnDate ? '（收據已繳回）' : '（⚠️ 收據尚未繳回）'), 'success');
